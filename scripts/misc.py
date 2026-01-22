@@ -11,6 +11,7 @@ import pickle
 import matplotlib.pyplot as plt
 import numpy as np
 from skimage.metrics import structural_similarity as ssim
+import streamlit as st 
 
 def MakeDir(DirName):
     if os.path.isdir(DirName) == False:
@@ -80,3 +81,75 @@ def extract_contrasts(data, new_list):
                 new_list['Creatine'].append(value['Anteroseptal']['Contrasts']['Creatine'])
                 new_list['rNOE'].append(value['Anteroseptal']['Contrasts']['Noe'])
                 new_list['MT'].append(value['Anteroseptal']['Contrasts']['Mt'])
+
+
+def prepare_data_for_saving_lite(pixel_maps, b1_map, wassr_map, t1_map, t1_r2, quesp_maps):
+    data_to_save = {
+        'submitted_data': st.session_state.submitted_data,
+        'user_geometry': st.session_state.user_geometry,
+        'log_messages': st.session_state.log_messages,
+        'fits': {},
+        'reference_images': {} 
+    }
+
+    # 1. Clean up ROI-based CEST Fits (Data_Dict)
+    # This removes the (4000,) arrays but keeps the (53,) raw data
+    if 'cest' in st.session_state.fits:
+        cest_roi_fits = {}
+        for roi_name, roi_data in st.session_state.fits['cest'].items():
+            # Create a copy and purge the interpolated data
+            lite_roi_data = dict(roi_data)
+            if 'Data_Dict' in lite_roi_data:
+                # Keep only raw data (short arrays)
+                clean_dict = {k: v for k, v in lite_roi_data['Data_Dict'].items() 
+                             if not k.endswith('_Fit') and not k.endswith('_Interp')}
+                lite_roi_data['Data_Dict'] = clean_dict
+            cest_roi_fits[roi_name] = lite_roi_data
+        data_to_save['fits']['cest'] = cest_roi_fits
+
+    # 2. Add Standard Maps (T1, B1, B0)
+    if t1_map is not None:
+        data_to_save['fits']['t1_ll_pixelwise'] = {'t1_map': t1_map, 'r2_map': t1_r2}
+    if b1_map is not None:
+        data_to_save['fits']['b1_map'] = b1_map
+    if wassr_map is not None:
+        data_to_save['fits']['b0_map'] = wassr_map
+
+    # 3. Add Pixelwise Maps (The Parameter Maps)
+    # Ensure we aren't saving any hidden 3D volumes here
+    if pixel_maps is not None:
+        data_to_save['fits']['cest_maps'] = pixel_maps
+
+    # 4. Reference Images (Only 2D slices)
+    for exp_type in st.session_state.processed_data:
+        exp_content = st.session_state.processed_data[exp_type]
+        if 'm0' in exp_content:
+            data_to_save['reference_images'][exp_type] = exp_content['m0']
+
+    return data_to_save
+
+def save_lite_results(pixel_maps, b1_map, wassr_map, t1_map, t1_r2, quesp_maps):
+    """
+    Creates the directory path and saves the trimmed lite dictionary.
+    """
+    # 1. Get the base path from session state
+    save_path = st.session_state.submitted_data["save_path"]
+    
+    # 2. Build the 'Raw' folder path
+    file_path = os.path.join(save_path, "Raw")
+    
+    # 3. Create the directory if it's missing
+    if not os.path.isdir(file_path):
+        os.makedirs(file_path)
+    
+    # 4. Prepare the trimmed data
+    data_to_save = prepare_data_for_saving_lite(
+        pixel_maps, b1_map, wassr_map, t1_map, t1_r2, quesp_maps
+    )
+    
+    # 5. Define final filename and dump
+    pickle_path = os.path.join(file_path, "raw_data_lite.pkl")
+    with open(pickle_path, "wb") as f:
+        pickle.dump(data_to_save, f)
+    
+    return pickle_path

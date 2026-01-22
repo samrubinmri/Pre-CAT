@@ -7,7 +7,6 @@ Created on Tue Jan  7 12:35:44 2025
 
 TODO:
 - Add option to upload data as Numpy array or DICOM
-- Add page for quick Cr/PCr analysis (with DICOM upload)
 - Change upload from path to uploading a .ZIP file
 - Change from automatically saving at path to download button
 - Modify saved data (entire session state is very inefficient)
@@ -22,9 +21,10 @@ from pathlib import Path
 # Third-party imports
 import streamlit as st
 # Local application imports
-from scripts import load_study, pre_processing, draw_rois, cest_fitting, quesp_fitting, plotting, plotting_quesp, plotting_wassr, plotting_damb1, BrukerMRI
+from scripts import load_study, pre_processing, draw_rois, cest_fitting, quesp_fitting, plotting, plotting_quesp, plotting_wassr, plotting_damb1, BrukerMRI, AREX, misc
 from scripts.mrf_scripts import load_mrf, parse_config, mrf_fitting, plotting_mrf
 from custom import st_functions
+import pickle
 
 # --- Constants for app setup --- #
 SITE_ICON = "./custom/icons/ksp.ico"
@@ -235,7 +235,7 @@ def do_data_submission():
     """
     Handles the data submission form.
     """
-    options = ["CEST", "QUESP", "CEST-MRF", "WASSR", "DAMB1"]
+    options = ["CEST", "QUESP", "CEST-MRF", "WASSR", "DAMB1", "T1-LL"]
     organs = ["Cardiac", "Other"]
     col1, col2 = st.columns((1,1))
     with col1:
@@ -329,7 +329,7 @@ def do_data_submission():
                             'Choose contrasts', help="Default contrasts are: amide, creatine, NOE. Water and MT are always fit.")
                         if choose_contrasts:
                             contrasts = ["NOE (-3.5 ppm)", "Amide", "Creatine", "Amine", "Hydroxyl", "NOE (-1.6 ppm)", "Salicylic acid"]
-                            default_contrasts = ["NOE (-3.5 ppm)", "Amide", "Creatine", "NOE (-1.6 ppm)"]
+                            default_contrasts = ["NOE (-3.5 ppm)", "Amide", "Amine", "Hydroxyl", "NOE (-1.6 ppm)"]
                             contrast_selection = st.pills ("Contrasts", contrasts, default=default_contrasts, selection_mode="multi")
                             st.session_state.custom_contrasts = contrast_selection
                         else:
@@ -510,7 +510,13 @@ def do_data_submission():
                             st.error("Incorrect flip angles: α = %i, 2α = %i" % (theta, two_theta))
                         else:
                             st.success("Flip angle validation successful! ")
-            
+            if "T1-LL" in selection:
+                t1ll_path = st.text_input('Input T1 Look-Locker exp number', placeholder='6', help="Inversion Recovery images")
+                if t1ll_path:
+                    t1ll_full_path = os.path.join(folder_path, t1ll_path)
+                    if os.path.isdir(t1ll_full_path):
+                        st.success("t1-ll folder found")
+                # Add t1ll_path to the session_state.submitted_data at the bottom of this function
             # Check if all fields are filled before enabling submit
             if all_fields_filled and (cest_validation and wassr_validation and mrf_validation and damb1_validation and quesp_validation):
                 if 'reference' in locals() and reference and reference_validation == False:
@@ -561,6 +567,8 @@ def do_data_submission():
                             st.session_state.submitted_data['mrf_config'] = config
                             st.session_state.submitted_data['proton_params'] = proton_params
                             st.session_state.submitted_data['mrf_method'] = mrf_method
+                        if "T1-LL" in selection:
+                            st.session_state.submitted_data['t1ll_path'] = t1ll_path
                         st.rerun()
             else:
                 if not all_fields_filled:
@@ -658,6 +666,9 @@ def do_processing_pipeline():
                     st.session_state.recon_data['t1'] = load_study.recon_t1map(submitted['t1_path'], submitted['folder_path'])
                 if exp_type == "cest-mrf":
                     st.session_state.recon_data['cest-mrf'] = load_study.recon_bruker(submitted['mrf_path'], submitted['folder_path'])
+                if exp_type == "t1-ll":
+                    st.session_state.recon_data['t1-ll'] = load_study.recon_bruker(submitted['t1ll_path'], submitted['folder_path'])
+
             st.session_state.pipeline_status['recon_done'] = True
             st_functions.message_logging("All reconstruction complete!")
             st.rerun()
@@ -673,6 +684,8 @@ def do_processing_pipeline():
             rectilinear_exps.append('quesp')
         if 'cest-mrf' in st.session_state.recon_data:
             rectilinear_exps.append('cest-mrf')
+        if 't1-ll' in st.session_state.recon_data:
+            rectilinear_exps.append('t1-ll')
         # Orient radial group
         if radial_exps and st.session_state.orientation_params.get('radial') is None:
             primary_exp = radial_exps[0] # Orient using the first radial experiment
@@ -705,14 +718,21 @@ def do_processing_pipeline():
             for exp_type in selection:
                 if exp_type in selection:
                     # Determine which orientation params to use
-                    orientation_type = 'rectilinear' if exp_type in ['damb1', 'quesp', 'cest-mrf'] or submitted.get(f'{exp_type}_type') == 'Rectilinear' else 'radial'
+                    orientation_type = 'rectilinear' if exp_type in ['damb1', 'quesp', 'cest-mrf', 't1-ll'] or submitted.get(f'{exp_type}_type') == 'Rectilinear' else 'radial'
                     k, flip = st.session_state.orientation_params[orientation_type]
                     recon = st.session_state.recon_data[exp_type]
                     oriented = load_study.rotate_image_stack(recon['imgs'], k)
                     if flip:
                         oriented = load_study.flip_image_stack_vertically(oriented)
                     # Apply further corrections
-                    if exp_type == 'cest-mrf':
+                    if exp_type == 't1-ll':
+                        # T1-LL does NOT use thermal_drift. 
+                        # Just store the oriented images.
+                        st.session_state.processed_data[exp_type] = {
+                            "imgs": oriented,
+                            "m0": oriented[:, :, -1] # Use the last TI as a reference (fully recovered)
+                        }
+                    elif exp_type == 'cest-mrf':
                         processed_mrf = recon.copy()
                         processed_mrf['imgs'] = oriented
                         st.session_state.processed_data[exp_type] = processed_mrf
@@ -811,6 +831,21 @@ def do_processing_pipeline():
             if "cest-mrf" in selection:
                 if st.session_state.submitted_data['mrf_method'] == 'Dot product':
                     st.session_state.fits['cest-mrf'] = mrf_fitting.mrf_dot_prod(st.session_state.submitted_data['mrf_config']['dict_fn'], st.session_state.processed_data['cest-mrf']['imgs'], masks)
+            if "t1-ll" in selection:
+                # 1. Get processed IR images
+                t1ll_data = st.session_state.processed_data.get('t1-ll')
+                masks_dict = st.session_state.user_geometry.get('masks', {})
+                if t1ll_data and masks_dict:
+                        # Determine target mask
+                        if submitted['organ'] == 'Cardiac' and 'lv' in masks_dict:
+                            target_mask = masks_dict['lv']
+                        else:
+                            first_key = list(masks_dict.keys())[0]
+                            target_mask = masks_dict[first_key]
+                # 3. Run the refactored fitting function
+                t1_ll_results = AREX.fit_t1_ll_iterative(t1ll_data['imgs'], target_mask)
+                st.session_state.fits['t1-ll'] = t1_ll_results
+
 
             st_functions.message_logging("All processing complete!")
             st.session_state.pipeline_status['fitting_done'] = True
@@ -825,7 +860,6 @@ def display_results():
     """
     submitted = st.session_state.submitted_data
     save_path = submitted['save_path']
-    
     if "CEST" in submitted['selection']:
         st.header('CEST Results')
         ref_image = st.session_state.processed_data['cest']['m0']
@@ -885,8 +919,43 @@ def display_results():
         plotting_damb1.plot_damb1(st.session_state.fits['damb1'], ref_image, st.session_state.user_geometry, save_path)
         if submitted['organ'] == 'Cardiac':
             plotting_damb1.plot_damb1_aha(st.session_state.fits['damb1'], ref_image, st.session_state.user_geometry['aha'], save_path)
+   
+    if "T1-LL" in submitted['selection']:
+        # Use the T1 results from session state
+        st.header('T1 Mapping (Look-Locker) Results')
+        t1_results = st.session_state.fits.get('t1-ll')
+        
+        # Use the M0/Reference image for the background
+        # We try to get the first available reconstructed image for context
+        ref_image = st.session_state.processed_data['t1-ll']['m0']
+        #ref_image = st.session_state.processed_data['t1-ll']['imgs'][:,:,0]
+        
+        if t1_results:
+            AREX.plot_t1_ll_results(t1_results, ref_image, save_path=submitted['save_path'])
+            # plotting some recovery curves and worst voxel for analysis
+            AREX.plot_recovery_analysis(t1_results, save_path=submitted['save_path'])
 
-    st_functions.save_raw(st.session_state)
+    # 1. Extract T1-LL Data
+    t1_ll_fit = st.session_state.fits.get('t1_ll', {})
+    
+    # Call the saving logic
+    final_path = misc.save_lite_results(
+        pixel_maps = st.session_state.fits.get('cest_pixelwise'),
+        b1_map = st.session_state.fits.get('damb1'),
+        wassr_map = st.session_state.fits.get('wassr_full_map'),
+        t1_map = t1_ll_fit.get('t1_map'),
+        t1_r2 = t1_ll_fit.get('r2_map'),
+        quesp_maps = st.session_state.fits.get('quesp_pixelwise')
+    )
+    
+    st.success(f"Trimmed results saved to: {final_path}")
+    # Save logic...
+    #final_path = os.path.join(st.session_state.submitted_data['save_path'], "Raw", "raw_data_lite.pkl")
+    #with open(final_path, 'wb') as f:
+    #    pickle.dump(data_to_save, f)
+    st.success("Lite package saved successfully.")
+
+    # working to trim down how much data is stored- lets see how this goes 01/20/2026
     if any(msg_type in ['warning', 'error'] for _, msg_type in st.session_state.log_messages):
         st.error("**One or more issues were noted during processing. Please review the log in the 'Process data' expander.**")
     st.success(f"Images, plots, and raw data saved at **{save_path}**")
